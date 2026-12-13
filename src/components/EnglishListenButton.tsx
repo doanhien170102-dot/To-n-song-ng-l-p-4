@@ -8,6 +8,8 @@ import {
   isWebSpeechSupported,
   playWebSpeechFallback,
   stopAllSpeech,
+  warmQuestionAudioFromLocalCache,
+  type ReadySpeechAudio,
 } from '../services/ttsService.ts';
 import type { Language } from '../types.ts';
 
@@ -26,9 +28,9 @@ const FALLBACK_NOTICE_EN =
   'AI voice is temporarily unavailable. Switching to backup browser voice so you can continue learning.';
 
 const DOUBLE_FAILURE_VI =
-  'Không thể phát âm thanh lúc này. Bạn vui lòng thử lại sau.';
+  'Không thể phát âm thanh lúc này. Bạn hãy chạm lại nút Nghe và kiểm tra thiết bị không ở chế độ im lặng nhé.';
 const DOUBLE_FAILURE_EN =
-  'Unable to play audio right now. Please try again later.';
+  'Unable to play audio right now. Please tap Listen again and check that your device is not muted.';
 
 function getSavedSpeed(): TtsSpeedMode {
   try {
@@ -69,9 +71,25 @@ export function EnglishListenButton({
     setPlaying(false);
     setLoading(false);
 
-    // Preload current question voice in background only when AI TTS is not cooling down
-    if (questionId && !getCachedQuestionAudio(questionId) && !isAiTtsCoolingDown()) {
-      void ensureQuestionAudio(questionId, { textEn }).catch(() => {});
+    // Ask mobile browser to start populating speech voices passively before user tap
+    if (isWebSpeechSupported()) {
+      try {
+        window.speechSynthesis.getVoices?.();
+      } catch {
+        // Ignore
+      }
+    }
+
+    // Warm local Browser Cache API + server cached WAV on mount (even during AI cooldown)
+    // so playback runs synchronously inside the tap handler without await breaking iOS gestures
+    if (questionId && !getCachedQuestionAudio(questionId)) {
+      void warmQuestionAudioFromLocalCache(questionId).then((localHit) => {
+        if (localHit) return;
+        return ensureQuestionAudio(questionId, {
+          textEn,
+          allowServerCacheCheckDuringCooldown: true,
+        }).catch(() => {});
+      });
     }
 
     return () => {
@@ -165,11 +183,7 @@ export function EnglishListenButton({
     return started;
   };
 
-  const startCachedAudioPlayback = (
-    url: string,
-    preloadedEl: HTMLAudioElement,
-    seq: number
-  ) => {
+  const startCachedAudioPlayback = (ready: ReadySpeechAudio, seq: number) => {
     if (seq !== requestSeqRef.current) return;
 
     if (activeStopCallback) {
@@ -186,8 +200,10 @@ export function EnglishListenButton({
     setPlaying(true);
     setStatusNotice(null);
 
-    audioManager.playSpeech(url, {
-      preloadedEl,
+    audioManager.playSpeech(ready.url, {
+      preloadedEl: ready.audioEl,
+      audioBuffer: ready.audioBuffer,
+      rawBuffer: ready.rawBuffer,
       rate: SPEED_RATE[speed],
       onEnded: () => {
         if (activeStopCallback === stopMe) {
@@ -201,7 +217,7 @@ export function EnglishListenButton({
           activeStopCallback = null;
         }
         if (seq !== requestSeqRef.current) return;
-        // If HTMLAudio playback fails, automatically fall back to Web Speech
+        // If HTMLAudio + AudioContext both fail, fall back to Web Speech
         triggerWebSpeechFallback(seq);
       },
     });
@@ -223,32 +239,43 @@ export function EnglishListenButton({
       activeStopCallback();
       activeStopCallback = null;
     }
-    stopAllSpeech();
 
     const mySeq = ++requestSeqRef.current;
     setStatusNotice(null);
 
-    // Priority 1 (instant synchronous RAM cache path)
+    // Path 1: Instant synchronous RAM cache playback (zero await — preserves iOS/iPadOS gesture)
     const ready = getCachedQuestionAudio(questionId);
     if (ready) {
-      startCachedAudioPlayback(ready.url, ready.audioEl, mySeq);
+      audioManager.unlock();
+      startCachedAudioPlayback(ready, mySeq);
       return;
     }
 
+    // Path 2: Synchronous Priority 3 fast path when AI TTS is cooling down
+    // (Mount warm-up already checked Browser & Server cache; skip await so mobile Web Speech works)
+    if (isAiTtsCoolingDown()) {
+      audioManager.unlock();
+      triggerWebSpeechFallback(mySeq);
+      return;
+    }
+
+    // Path 3: Prime mobile audio elements & Web Speech SYNCHRONOUSLY before awaiting fetch
+    stopAllSpeech();
+    audioManager.primeSpeechForGesture({ primeWebSpeech: true });
+
     setLoading(true);
     try {
-      // Priority 1 (Browser Cache API / server disk cache) -> Priority 2 (Gemini TTS)
       const loaded = await ensureQuestionAudio(questionId, {
         textEn,
         allowServerCacheCheckDuringCooldown: true,
       });
       if (mySeq !== requestSeqRef.current) return;
       setLoading(false);
-      startCachedAudioPlayback(loaded.url, loaded.audioEl, mySeq);
+      startCachedAudioPlayback(loaded, mySeq);
     } catch {
       if (mySeq !== requestSeqRef.current) return;
       setLoading(false);
-      // Priority 3: Seamless Web Speech fallback with friendly notice (no raw API JSON)
+      // Priority 3: Web Speech fallback (with primed gesture on mobile)
       triggerWebSpeechFallback(mySeq);
     }
   };

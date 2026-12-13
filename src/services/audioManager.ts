@@ -43,6 +43,9 @@ const SFX_EVENTS: FetchableSoundEvent[] = [
   'game_victory',
 ];
 
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
 class AudioManager {
   private soundEffectsEnabled = true;
   private bgMusicEnabled = false;
@@ -56,6 +59,10 @@ class AudioManager {
   private activeCelebrationPlaying = false;
 
   private activeSpeech: HTMLAudioElement | null = null;
+  private activeSpeechSource: AudioBufferSourceNode | null = null;
+  private sharedSpeechEl: HTMLAudioElement | null = null;
+  private speechElUnlocked = false;
+  private speechWebUnlocked = false;
   private bgAudio: HTMLAudioElement | null = null;
 
   private htmlAudioCache = new Map<string, HTMLAudioElement>();
@@ -704,13 +711,100 @@ class AudioManager {
     }
   }
 
+  private getOrCreateSharedSpeechEl(): HTMLAudioElement {
+    if (!this.sharedSpeechEl) {
+      const el = new Audio();
+      el.preload = 'auto';
+      (el as any).playsInline = true;
+      try {
+        el.setAttribute('playsinline', '');
+        el.setAttribute('webkit-playsinline', '');
+      } catch {
+        // Ignore
+      }
+      this.sharedSpeechEl = el;
+    }
+    return this.sharedSpeechEl;
+  }
+
+  /**
+   * Synchronously called inside a click/tap handler before any async fetch so
+   * iOS/iPadOS Safari & mobile browsers preserve audio playback permission.
+   */
+  public primeSpeechForGesture(opts?: { primeWebSpeech?: boolean }): void {
+    this.unlock();
+
+    if (typeof window === 'undefined') return;
+    const el = this.getOrCreateSharedSpeechEl();
+    if (!this.speechElUnlocked) {
+      try {
+        el.src = SILENT_WAV_DATA_URI;
+        el.volume = 0;
+        const p = el.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            this.speechElUnlocked = true;
+          }).catch(() => {
+            // Non-fatal; Web AudioContext or user-gesture fallback handles playback
+          });
+        } else {
+          this.speechElUnlocked = true;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (
+      opts?.primeWebSpeech &&
+      !this.speechWebUnlocked &&
+      'speechSynthesis' in window &&
+      typeof window.speechSynthesis?.speak === 'function' &&
+      typeof SpeechSynthesisUtterance !== 'undefined'
+    ) {
+      try {
+        const synth = window.speechSynthesis;
+        if (!synth.speaking && !synth.pending) {
+          const primer = new SpeechSynthesisUtterance(' ');
+          primer.lang = 'en-US';
+          primer.volume = 0;
+          primer.rate = 10;
+          synth.speak(primer);
+          this.speechWebUnlocked = true;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  public async decodeSpeechArrayBuffer(buf: ArrayBuffer): Promise<AudioBuffer | null> {
+    const ctx = this.ensureAudioContext();
+    if (!ctx || !buf || buf.byteLength === 0) return null;
+    try {
+      return await ctx.decodeAudioData(buf.slice(0));
+    } catch {
+      return null;
+    }
+  }
+
   private webSpeechStopHook: (() => void) | null = null;
 
   public setWebSpeechStopHook(hook: (() => void) | null): void {
     this.webSpeechStopHook = hook;
   }
 
-  public stopSpeech(): void {
+  public stopSpeech(options?: { skipWebSpeechCancel?: boolean }): void {
+    if (this.activeSpeechSource) {
+      try {
+        this.activeSpeechSource.onended = null;
+        this.activeSpeechSource.stop();
+        this.activeSpeechSource.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.activeSpeechSource = null;
+    }
     if (this.activeSpeech) {
       try {
         this.activeSpeech.onended = null;
@@ -729,9 +823,17 @@ class AudioManager {
         // Ignore
       }
     }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    if (
+      !options?.skipWebSpeechCancel &&
+      typeof window !== 'undefined' &&
+      'speechSynthesis' in window
+    ) {
       try {
-        window.speechSynthesis.cancel();
+        const synth = window.speechSynthesis;
+        // On iOS Safari, calling cancel() when idle can break the next speak() call
+        if (synth.speaking || synth.pending) {
+          synth.cancel();
+        }
       } catch {
         // Ignore
       }
@@ -745,6 +847,8 @@ class AudioManager {
     audioUrl: string,
     opts?: {
       preloadedEl?: HTMLAudioElement | null;
+      audioBuffer?: AudioBuffer | null;
+      rawBuffer?: ArrayBuffer | null;
       rate?: number;
       onEnded?: () => void;
       onError?: () => void;
@@ -753,7 +857,63 @@ class AudioManager {
     this.unlock();
     this.stopSpeech();
 
-    const speech = opts?.preloadedEl || new Audio(audioUrl);
+    const rate = opts?.rate ?? 0.94;
+    const targetVolume = Math.max(0.75, this.volume);
+
+    if (this.bgAudio && !this.bgAudio.paused) {
+      this.bgAudio.volume = this.volume * 0.08;
+    }
+
+    const restoreBgVolume = () => {
+      if (this.bgAudio && this.bgMusicEnabled) {
+        this.bgAudio.volume = this.volume * 0.35;
+      }
+    };
+
+    const tryWebAudioFallback = async (): Promise<boolean> => {
+      const ctx = this.ensureAudioContext();
+      if (!ctx) return false;
+      try {
+        if (ctx.state === 'suspended') {
+          await ctx.resume().catch(() => {});
+        }
+        let decoded = opts?.audioBuffer || null;
+        if (!decoded && opts?.rawBuffer) {
+          decoded = await ctx.decodeAudioData(opts.rawBuffer.slice(0));
+        }
+        if (!decoded) return false;
+
+        const source = ctx.createBufferSource();
+        const gain = ctx.createGain();
+        source.buffer = decoded;
+        source.playbackRate.value = rate;
+        gain.gain.setValueAtTime(targetVolume, ctx.currentTime);
+        source.connect(gain);
+        gain.connect(ctx.destination);
+
+        this.activeSpeechSource = source;
+        source.onended = () => {
+          if (this.activeSpeechSource === source) {
+            this.activeSpeechSource = null;
+          }
+          try {
+            source.disconnect();
+            gain.disconnect();
+          } catch {
+            // Ignore
+          }
+          restoreBgVolume();
+          opts?.onEnded?.();
+        };
+        source.start(0);
+        return true;
+      } catch {
+        this.activeSpeechSource = null;
+        return false;
+      }
+    };
+
+    const speech = this.sharedSpeechEl ? this.getOrCreateSharedSpeechEl() : opts?.preloadedEl || this.getOrCreateSharedSpeechEl();
     if (speech.src !== audioUrl) {
       speech.src = audioUrl;
     }
@@ -762,41 +922,54 @@ class AudioManager {
     } catch {
       // Ignore if metadata not loaded yet
     }
-    speech.playbackRate = opts?.rate ?? 0.92;
+    speech.playbackRate = rate;
     if ('preservesPitch' in speech) {
       (speech as any).preservesPitch = true;
     }
-    speech.volume = Math.max(0.75, this.volume);
+    speech.volume = targetVolume;
 
-    if (this.bgAudio && !this.bgAudio.paused) {
-      this.bgAudio.volume = this.volume * 0.08;
-    }
-
-    const restore = () => {
+    let handled = false;
+    const cleanupHtml = () => {
+      speech.onended = null;
+      speech.onerror = null;
       if (this.activeSpeech === speech) {
         this.activeSpeech = null;
       }
-      if (this.bgAudio && this.bgMusicEnabled) {
-        this.bgAudio.volume = this.volume * 0.35;
-      }
+    };
+
+    const handleFailure = () => {
+      if (handled) return;
+      handled = true;
+      cleanupHtml();
+      void tryWebAudioFallback().then((started) => {
+        if (!started) {
+          restoreBgVolume();
+          opts?.onError?.();
+        }
+      });
     };
 
     speech.onended = () => {
-      restore();
+      if (handled) return;
+      handled = true;
+      cleanupHtml();
+      restoreBgVolume();
       opts?.onEnded?.();
     };
     speech.onerror = () => {
-      restore();
-      opts?.onError?.();
+      handleFailure();
     };
 
     this.activeSpeech = speech;
-    const p = speech.play();
-    if (p && typeof p.catch === 'function') {
-      p.catch(() => {
-        restore();
-        opts?.onError?.();
-      });
+    try {
+      const p = speech.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {
+          handleFailure();
+        });
+      }
+    } catch {
+      handleFailure();
     }
   }
 }
